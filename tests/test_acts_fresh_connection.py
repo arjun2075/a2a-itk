@@ -13,10 +13,13 @@ from pathlib import Path
 import httpx
 import pytest
 from pydantic import ValidationError
+import yaml
 from test_suite.acts import load_suite
 from test_suite.acts.dispatcher import JsonRpcDispatcher, RestDispatcher
+from test_suite.acts.dispatcher.base import Dispatcher, WireResponse
+from test_suite.acts.loader import ActsFileError
 from test_suite.acts.runner import Outcome, Runner
-from test_suite.acts.schema import Test as ActsTest, RunnerRequirement
+from test_suite.acts.schema import Test as ActsTest, RunnerRequirement, TransportBinding
 
 FIXTURE = Path(__file__).parent / "fixtures/h09/auth-security.acts.yaml"
 
@@ -46,6 +49,109 @@ def test_invalid_contract(change):
         data["steps"][1]["raw"] = {"method": "GET", "path": "/tasks/x"}
     with pytest.raises(ValidationError):
         ActsTest.model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# Explicit `false`: §4.5 scopes every requirement to steps that set the field
+# `true`. A generator that emits default booleans must not make a runnable
+# test skip, fail to load, or acquire a transport restriction.
+# ---------------------------------------------------------------------------
+
+
+def _candidate_with_fresh(value, *, declare):
+    data = candidate().model_dump(exclude_none=True, mode="json")
+    data["steps"][1]["fresh_connection"] = value
+    if not declare:
+        data.pop("runner_requirements")
+    return data
+
+
+def _load(tmp_path, data):
+    document = {
+        "acts_version": "1.0",
+        "spec_version": "1.0",
+        "suites": [{"id": "auth-security", "name": "Auth", "tests": [data]}],
+    }
+    path = tmp_path / "auth-security.acts.yaml"
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return load_suite(path)
+
+
+def test_explicit_false_loads_without_the_declaration(tmp_path):
+    loaded = _load(tmp_path, _candidate_with_fresh(False, declare=False))
+    test = loaded.by_id("SEC-AUTH-007").test
+    assert test.steps[1].fresh_connection is False
+    assert not test.runner_requirements
+
+
+class _PlainDispatcher(Dispatcher):
+    """No fresh-connection capability (the base-class default); records
+    whether the runner ever reached for the fresh dispatch path."""
+
+    binding = TransportBinding.JSONRPC
+
+    def __init__(self):
+        self.calls = []
+        self.fresh_calls = []
+
+    async def dispatch(self, operation, params=None, headers=None):
+        self.calls.append(operation)
+        return WireResponse(status=200, payload={})
+
+    async def dispatch_fresh(self, operation, params=None, headers=None):
+        self.fresh_calls.append(operation)
+        return WireResponse(status=200, payload={})
+
+    async def dispatch_raw(self, raw, headers=None):
+        return WireResponse(status=200, payload={})
+
+    async def stream(self, operation, params=None, headers=None):
+        yield
+
+    async def stream_raw(self, raw, headers=None):
+        yield
+
+
+def test_explicit_false_runs_on_a_runner_without_the_capability():
+    test = ActsTest.model_validate(
+        {
+            "id": "FC-FALSE-001",
+            "name": "Explicit false needs no capability",
+            "level": "must",
+            "steps": [
+                {
+                    "id": "get",
+                    "operation": "get_task",
+                    "params": {"id": "T1"},
+                    "fresh_connection": False,
+                    "expect": {"status": 200},
+                }
+            ],
+        }
+    )
+    dispatcher = _PlainDispatcher()
+    assert dispatcher.supports_fresh_connection is False
+    result = asyncio.run(Runner(dispatcher, capabilities=[]).run_test(test))
+    assert result.result is Outcome.PASS
+    assert len(dispatcher.calls) == 1 and not dispatcher.fresh_calls
+
+
+def test_true_without_the_declaration_fails_to_load(tmp_path):
+    with pytest.raises(ActsFileError):
+        _load(tmp_path, _candidate_with_fresh(True, declare=False))
+
+
+@pytest.mark.parametrize("shape", ["streaming", "repeat"])
+def test_explicit_false_loads_on_streaming_and_repeat_steps(shape):
+    data = _candidate_with_fresh(False, declare=False)
+    if shape == "streaming":
+        data["steps"][1]["operation"] = "subscribe_to_task"
+    else:
+        data["steps"][1]["repeat"] = {
+            "until": "status.state == X",
+            "max_attempts": 2,
+        }
+    assert ActsTest.model_validate(data).steps[1].fresh_connection is False
 
 
 @pytest.mark.parametrize("advertise", [False, True])

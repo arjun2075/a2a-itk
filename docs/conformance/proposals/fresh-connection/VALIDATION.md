@@ -16,7 +16,12 @@ resumption, or delegation.
 
 ## Validation
 
-- 22 focused checks passed, with no skips.
+- 27 focused checks passed, with no skips. Five of them pin the §4.5
+  wording fix in the spec (the requirements bind steps that set the field
+  `true` only): an explicit `fresh_connection: false` with no
+  `runner_requirements` loads and runs on a runner without the capability,
+  `true` without the declaration fails to load, and explicit `false` loads
+  on a streaming step and on a `repeat` step.
 - 339 relevant runner/schema/dispatcher/pipeline/end-to-end checks passed.
 - The complete proposed upstream corpus loaded: 114 tests. The upstream
   candidate is identical to the fixture used in the network tests.
